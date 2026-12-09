@@ -9,6 +9,7 @@
 | Zed Task Label | CLI Command | Description |
 | :--- | :--- | :--- |
 | **`Run Game`** | `make run` | Runs the root game locally using your LÖVE binary |
+| **`Debug with Hot-Reload`** | `make hotlove` | Runs the root game with live Lua + asset hot-reload (`F5` re-runs `love.load()`; see [Hot-Reload](./hotreload.md)) |
 | **`Example 1..6: ...`** | `love examples/<name>` | Runs any of the 6 example games in `examples/` |
 | **`Package .love`** | `make love` | Packages the project into `build/zed2love.love` |
 | **`Build WASM`** | `make wasm` | Builds the `.love` file and compiles the HTML5/WASM bundle into `build/web/` |

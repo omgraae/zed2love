@@ -18,6 +18,7 @@
 --- @field draw? fun() User-defined drawing callback operating in virtual game coordinates (`function lovemap.draw()`)
 --- @field moonshine table Embedded vrld/moonshine library (`src.moonshine`)
 --- @field effects table Alias for `moonshine.effects`
+--- @field hotreload table|nil Active dev hot-reload coordinator when launched via `make hotlove` (`ZED2LOVE_HOTRELOAD=1`)
 local lovemap = {
     aspect_w = 16,
     aspect_h = 9,
@@ -36,10 +37,13 @@ local lovemap = {
     border_color = { 0.0, 0.0, 0.0, 1.0 },
     post_effect = nil,
     draw = nil,
+    hotreload = nil,
     _active = false,
     _prev_canvas = nil,
     _prev_scissor = nil,
     _resize_listeners = {},
+    _post_effect_resize_listener = nil,
+    _asset_cache = {},
     _hooks_installed = false,
 }
 
@@ -49,10 +53,14 @@ if ok_ms and moonshine then
     lovemap.effects = moonshine.effects
 end
 
+local function normalizeAssetPath(path)
+    return (path:gsub("^%./", ""):gsub("\\", "/"):gsub("/+", "/"))
+end
+
 --- Recomputes scale and letterbox/pillarbox offsets for the given window dimensions.
 --- Automatically hooked into LÖVE's `resize` event handler.
 --- @param win_w? number Actual window width in pixels (defaults to love.graphics.getDimensions())
---- @param win_h? number Actual window height in pixels
+--- @param win_h? number Actual window height in pixels (defaults to love.graphics.getDimensions())
 function lovemap.resize(win_w, win_h)
     if not win_w or not win_h then
         win_w, win_h = love.graphics.getDimensions()
@@ -162,13 +170,15 @@ function lovemap.newEffect(first_effect, ...)
         for _, eff in ipairs(extra_effects) do
             chain = chain.chain(resolveEffect(eff))
         end
-        lovemap.onResize(function(vw, vh)
+        local listener = function(vw, vh)
             if chain and type(chain.resize) == "function" then
                 lovemap.withVirtualMetrics(function()
                     chain.resize(vw, vh)
                 end)
             end
-        end)
+        end
+        chain._lovemap_resize_listener = listener
+        lovemap.onResize(listener)
         return chain
     end)
 end
@@ -180,6 +190,15 @@ end
 --- @param ... string|function|table Additional chained effects
 --- @return table chain The active full-screen moonshine chain
 function lovemap.setShaders(first_effect, ...)
+    if lovemap._post_effect_resize_listener then
+        for i = #lovemap._resize_listeners, 1, -1 do
+            if lovemap._resize_listeners[i] == lovemap._post_effect_resize_listener then
+                table.remove(lovemap._resize_listeners, i)
+            end
+        end
+        lovemap._post_effect_resize_listener = nil
+    end
+
     if not first_effect then
         lovemap.post_effect = nil
         --- @diagnostic disable-next-line: return-type-mismatch
@@ -187,6 +206,7 @@ function lovemap.setShaders(first_effect, ...)
     end
     local chain = lovemap.newEffect(first_effect, ...)
     lovemap.post_effect = chain
+    lovemap._post_effect_resize_listener = chain._lovemap_resize_listener
     return chain
 end
 
@@ -254,8 +274,76 @@ function lovemap.withEffect(effect, params_or_draw, draw_fn)
     end)
 end
 
+--- Loads and caches a `love.Image` by path. When running under `make hotlove`, edits to the
+--- image file on disk automatically swap the cached texture on the next scan tick.
+--- @param path string Relative path to the image file (e.g. `"assets/player.png"`)
+--- @param opts? { filter?: "linear"|"nearest", wrap?: "clamp"|"repeat"|"mirroredrepeat"|"clampzero" }
+--- @return love.Image
+function lovemap.loadImage(path, opts)
+    local key = normalizeAssetPath(path)
+    local cached = lovemap._asset_cache[key]
+    if cached and cached.kind == "image" and cached.asset then
+        return cached.asset
+    end
+    local img = love.graphics.newImage(key)
+    if type(opts) == "table" then
+        if opts.filter then
+            img:setFilter(opts.filter, opts.filter)
+        end
+        if opts.wrap then
+            img:setWrap(opts.wrap, opts.wrap)
+        end
+    end
+    lovemap._asset_cache[key] = { kind = "image", asset = img }
+    return img
+end
+
+--- Loads and caches a `love.Shader` from a `.glsl`/`.frag`/`.vert` file path.
+--- When running under `make hotlove`, edits to the shader file recompile and swap the cached
+--- shader live (preserving the previous working shader if a GLSL compile error occurs).
+--- @param path string Relative path to the shader file (e.g. `"shaders/water.glsl"`)
+--- @return love.Shader
+function lovemap.loadShader(path)
+    local key = normalizeAssetPath(path)
+    local cached = lovemap._asset_cache[key]
+    if cached and cached.kind == "shader" and cached.asset then
+        return cached.asset
+    end
+    local shader = love.graphics.newShader(key)
+    lovemap._asset_cache[key] = { kind = "shader", asset = shader }
+    return shader
+end
+
+--- Configures which directories and file extensions are watched for non-Lua asset hot-reloads.
+--- Safe no-op in production builds when hot-reload is not active.
+--- @param opts { dirs?: string[], extensions?: string[] }
+function lovemap.watchAssets(opts)
+    if lovemap.hotreload and lovemap.hotreload.watchAssets then
+        lovemap.hotreload.watchAssets(opts)
+    end
+end
+
+--- Registers a callback `fn(path, ext, reloaded_asset)` invoked when a watched non-Lua asset
+--- changes on disk under `make hotlove`. Safe no-op in production builds.
+--- @param fn fun(path: string, ext: string, reloaded_asset?: any)
+function lovemap.onAssetReload(fn)
+    if lovemap.hotreload and lovemap.hotreload.onAssetReload then
+        lovemap.hotreload.onAssetReload(fn)
+    end
+end
+
+--- Safely resets internal render state (used on error recovery during hot-reload).
+function lovemap._resetRenderState()
+    lovemap._active = false
+    lovemap._prev_canvas = nil
+    lovemap._prev_scissor = nil
+    pcall(love.graphics.setCanvas)
+    pcall(love.graphics.setScissor)
+end
+
 --- Installs automatic hooks into LÖVE (`love.draw`, `love.handlers.resize`, `love.handlers.keypressed`)
 --- so `main.lua` only needs `function lovemap.draw()` without boilerplate `love.resize` or `love.keypressed`.
+--- If `ZED2LOVE_HOTRELOAD=1` is set (via `make hotlove`), also activates `src/dev/hotreload.lua`.
 local function installHooks()
     if lovemap._hooks_installed then
         return
@@ -289,6 +377,19 @@ local function installHooks()
         love.draw = function()
             if type(lovemap.draw) == "function" then
                 lovemap.render(lovemap.draw, lovemap.post_effect)
+            end
+        end
+    end
+
+    -- Dev-only hot-reload activation via `make hotlove` (ZED2LOVE_HOTRELOAD=1)
+    if os.getenv("ZED2LOVE_HOTRELOAD") == "1" then
+        local ok_hr, hotreload = pcall(require, "src.dev.hotreload")
+        if ok_hr and hotreload and type(hotreload.install) == "function" then
+            lovemap.hotreload = hotreload.install(lovemap)
+        else
+            print("[hotreload] Failed to load src.dev.hotreload: " .. tostring(hotreload))
+            if io.stdout then
+                io.stdout:flush()
             end
         end
     end
@@ -475,18 +576,25 @@ end
 function lovemap.render(draw_fn, effect)
     effect = effect or lovemap.post_effect
     lovemap.start()
-    if effect then
-        lovemap.withVirtualMetrics(function()
-            local prev_bg = { love.graphics.getBackgroundColor() }
-            love.graphics.setBackgroundColor(lovemap.background)
-            love.graphics.setColor(1, 1, 1, 1)
-            effect(draw_fn)
-            love.graphics.setBackgroundColor(prev_bg)
-        end)
+    local ok, err = pcall(function()
+        if effect then
+            lovemap.withVirtualMetrics(function()
+                local prev_bg = { love.graphics.getBackgroundColor() }
+                love.graphics.setBackgroundColor(lovemap.background)
+                love.graphics.setColor(1, 1, 1, 1)
+                effect(draw_fn)
+                love.graphics.setBackgroundColor(prev_bg)
+            end)
+        else
+            draw_fn()
+        end
+    end)
+    if ok then
+        lovemap.finish()
     else
-        draw_fn()
+        lovemap._resetRenderState()
+        error(err, 0)
     end
-    lovemap.finish()
 end
 
 --- Toggles fullscreen mode and updates the virtual viewport mapping.
@@ -511,6 +619,7 @@ end
 
 --- Handles standard `lovemap` hotkeys:
 --- - `f11`: Toggles fullscreen
+--- - `f5`: Manually re-runs `love.load()` when hot-reload (`make hotlove`) is active
 --- - `escape`: Exits fullscreen if currently fullscreen (or quits the game if `quit_on_escape` is true and already windowed)
 --- Automatically hooked into `love.handlers.keypressed` when `lovemap.aspect(...)` is called.
 --- @param key love.KeyConstant
@@ -519,6 +628,9 @@ end
 function lovemap.keypressed(key, opts)
     if key == "f11" then
         lovemap.toggleFullscreen()
+        return true
+    elseif key == "f5" and lovemap.hotreload then
+        lovemap.hotreload.reloadGame()
         return true
     elseif key == "escape" then
         if lovemap.exitFullscreen() then

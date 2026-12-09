@@ -35,19 +35,25 @@ EXCLUDES := \
 	"README.md" \
 	"LICENSE" \
 	"main.lua.example" \
+	"docs/*" \
 	"examples/*" \
 	"skills/*" \
+	"src/dev/*" \
 	".agents/*" \
 	"$(BUILD_DIR)/*" \
 	"dist/*"
 
-.PHONY: all run love wasm wasm-examples wasm-hub serve clean help
+.PHONY: all run hotlove love wasm wasm-examples wasm-hub serve clean help
 
 all: wasm
 
 ## Run the game locally with LÖVE
 run:
 	"$(LOVE)" .
+
+## Run the game locally with live Lua + asset hot-reload (dev only; excluded from builds)
+hotlove:
+	ZED2LOVE_HOTRELOAD=1 "$(LOVE)" $(or $(DIR),.)
 
 ## Package the project into a .love zip archive
 love: $(LOVE_FILE)
@@ -81,7 +87,7 @@ wasm-examples:
 		echo "=== Building example to WASM: $$ex ==="; \
 		rm -f "$(BUILD_DIR)/examples/$$ex.love"; \
 		(cd "examples/$$ex" && zip -9 -q -r "../../$(BUILD_DIR)/examples/$$ex.love" . -x "*.DS_Store"); \
-		zip -9 -q -r "$(BUILD_DIR)/examples/$$ex.love" src -x "*.DS_Store"; \
+		zip -9 -q -r "$(BUILD_DIR)/examples/$$ex.love" src -x "*.DS_Store" "src/dev/*"; \
 		mkdir -p "$(WASM_DIR)/examples/$$ex"; \
 		if command -v love.js >/dev/null 2>&1; then \
 			love.js "$(BUILD_DIR)/examples/$$ex.love" "$(WASM_DIR)/examples/$$ex" -t "zed2love - $$ex" -m $(MEMORY) -c; \
@@ -134,6 +140,7 @@ clean:
 help:
 	@echo "Available targets:"
 	@echo "  make run           - Run the main game locally using LÖVE"
+	@echo "  make hotlove       - Run the main game with live Lua + asset hot-reload (F5 reloads love.load)"
 	@echo "  make love          - Package the main game into $(LOVE_FILE)"
 	@echo "  make wasm          - Build main game + all 6 examples to WASM in $(WASM_DIR)"
 	@echo "  make wasm-examples - Build only the 6 examples to WASM in $(WASM_DIR)/examples"

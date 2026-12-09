@@ -12,6 +12,18 @@
     "allow_concurrent_runs": false
   },
   {
+    "label": "Debug with Hot-Reload",
+    "command": "make",
+    "args": [
+      "hotlove"
+    ],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "reveal": "always",
+    "hide": "never",
+    "use_new_terminal": true,
+    "allow_concurrent_runs": false
+  },
+  {
     "label": "Example 1: Train Ride",
     "command": "/Applications/love.app/Contents/MacOS/love",
     "args": [
