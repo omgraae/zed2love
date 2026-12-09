@@ -7,12 +7,27 @@ local lovemap = require("src.lovemap")
 local t = 0
 local speed = 320
 local haze_shader
+local headlight_shader
+local headlight_mesh
 local smoke = {}
 local stars = {}
+
+-- Rolling hills parameters shared between terrain rendering and farm placement
+local HILL_BASE_Y = 665
+local HILL_AMP = 65
+local HILL_FREQ = 0.0028
+local HILL_SEED = 4.2
 
 -- Procedural deterministic pseudo-random helper
 local function hash(n)
     return (math.sin(n * 12.9898 + 78.233) * 43758.5453) % 1
+end
+
+local function sampleTerrainY(wx, base_y, amp, freq, seed)
+    local h = math.sin(wx * freq + seed) * amp
+        + math.sin(wx * freq * 2.3 + seed * 2) * (amp * 0.42)
+        + math.cos(wx * freq * 5.1 + seed * 3) * (amp * 0.16)
+    return base_y - math.abs(h)
 end
 
 function love.load()
@@ -36,6 +51,30 @@ function love.load()
         }
     ]])
     haze_shader:send("haze_color", { 0.95, 0.68, 0.52 })
+
+    -- Soft volumetric headlight cone shader: tapers smoothly to zero along length and edges
+    headlight_shader = love.graphics.newShader([[
+        vec4 effect(vec4 color, Image tex, vec2 uv, vec2 px) {
+            float dx = uv.x;
+            float dy = uv.y;
+            float u = clamp(dx / 450.0, 0.0, 1.0);
+            float half_w = mix(5.0, 95.0, u);
+            float edge = clamp(abs(dy) / half_w, 0.0, 1.0);
+            float longitudinal = pow(1.0 - u, 2.0);
+            float radial = pow(1.0 - edge, 1.6);
+            float core = pow(1.0 - edge, 3.2) * pow(1.0 - u, 1.4) * 0.35;
+            float intensity = longitudinal * radial + core;
+            return vec4(color.rgb, color.a * clamp(intensity, 0.0, 1.0));
+        }
+    ]])
+
+    -- Headlight cone mesh storing local (dx, dy) relative to headlamp origin (194, -64) in UVs
+    headlight_mesh = love.graphics.newMesh({
+        { 194, -69, 0, -5, 1, 1, 1, 1 },
+        { 644, -159, 450, -95, 1, 1, 1, 1 },
+        { 644, 31, 450, 95, 1, 1, 1, 1 },
+        { 194, -59, 0, 5, 1, 1, 1, 1 },
+    }, "fan", "static")
 
     for i = 1, 45 do
         stars[i] = { x = hash(i) * 1600, y = hash(i + 100) * 340, r = 1 + hash(i + 200) * 1.5 }
@@ -81,51 +120,70 @@ local function drawMountainLayer(scroll, base_y, amp, freq, col, seed)
     love.graphics.setColor(col)
     local step = 20
     local prev_x = 0
-    local prev_y = base_y - math.abs(math.sin(scroll * freq + seed) * amp)
+    local prev_y = sampleTerrainY(scroll, base_y, amp, freq, seed)
     for x = step, 1600, step do
         local wx = x + scroll
-        local h = math.sin(wx * freq + seed) * amp
-            + math.sin(wx * freq * 2.3 + seed * 2) * (amp * 0.42)
-            + math.cos(wx * freq * 5.1 + seed * 3) * (amp * 0.16)
-        local cur_y = base_y - math.abs(h)
+        local cur_y = sampleTerrainY(wx, base_y, amp, freq, seed)
         love.graphics.polygon("fill", prev_x, 900, prev_x, prev_y, x, cur_y, x, 900)
         prev_x, prev_y = x, cur_y
     end
 end
 
-local function drawFarmsAndHills(scroll)
-    -- Rolling hills
-    drawMountainLayer(scroll, 665, 65, 0.0028, { 0.24, 0.42, 0.28, 1.0 }, 4.2)
+local function sampleHillY(wx)
+    return sampleTerrainY(wx, HILL_BASE_Y, HILL_AMP, HILL_FREQ, HILL_SEED)
+end
 
-    -- Little farmhouses, barns, and windmills tucked into the hills
+local function drawFarmsAndHills(scroll)
+    -- Little farmhouses, barns, and windmills seated directly onto the hill contour.
+    -- Drawn behind the opaque hill polygon with extended foundations so every structure
+    -- sits flush against the exact hillside slope without ever floating.
     local spacing = 420
     local first_i = math.floor(scroll / spacing) - 1
     for i = first_i, first_i + 6 do
         local wx = i * spacing
         local sx = wx - scroll
-        local hy = 640 - math.abs(math.sin(wx * 0.0028 + 4.2) * 45)
 
-        -- Red barn with pitched roof
+        -- Red barn with pitched roof (spans wx .. wx + 46)
+        local barn_y_l = sampleHillY(wx)
+        local barn_y_r = sampleHillY(wx + 46)
+        local barn_roof_y = math.min(barn_y_l, barn_y_r) - 24
+        local barn_base_y = math.max(barn_y_l, barn_y_r) + 24
+
         love.graphics.setColor(0.58, 0.22, 0.20, 1)
-        love.graphics.rectangle("fill", sx, hy - 26, 46, 26)
+        love.graphics.rectangle("fill", sx, barn_roof_y, 46, barn_base_y - barn_roof_y)
         love.graphics.setColor(0.35, 0.16, 0.16, 1)
-        love.graphics.polygon("fill", sx - 4, hy - 26, sx + 23, hy - 44, sx + 50, hy - 26)
+        love.graphics.polygon("fill", sx - 4, barn_roof_y, sx + 23, barn_roof_y - 18, sx + 50, barn_roof_y)
 
         -- Warm glowing barn window
         love.graphics.setColor(1.0, 0.88, 0.48, 1)
-        love.graphics.rectangle("fill", sx + 18, hy - 18, 10, 10)
+        love.graphics.rectangle("fill", sx + 18, barn_roof_y + 7, 10, 10)
 
-        -- Silo & spinning windmill
+        -- Silo (spans wx + 52 .. wx + 66)
+        local silo_y_l = sampleHillY(wx + 52)
+        local silo_y_r = sampleHillY(wx + 66)
+        local silo_top_y = math.min(silo_y_l, silo_y_r) - 40
+        local silo_base_y = math.max(silo_y_l, silo_y_r) + 24
+
         love.graphics.setColor(0.72, 0.70, 0.68, 1)
-        love.graphics.rectangle("fill", sx + 52, hy - 42, 14, 42, 5, 5)
-        local mx, my = sx - 38, hy - 38
+        love.graphics.rectangle("fill", sx + 52, silo_top_y, 14, silo_base_y - silo_top_y, 5, 5)
+
+        -- Spinning windmill (legs at wx - 46 and wx - 30)
+        local mill_y_l = sampleHillY(wx - 46)
+        local mill_y_r = sampleHillY(wx - 30)
+        local mill_y_c = sampleHillY(wx - 38)
+        local mill_base_y = math.max(mill_y_l, mill_y_r) + 20
+        local mx, my = sx - 38, math.min(mill_y_l, mill_y_c, mill_y_r) - 38
+
         love.graphics.setLineWidth(2)
-        love.graphics.line(mx - 8, hy, mx, my, mx + 8, hy)
+        love.graphics.line(mx - 8, mill_base_y, mx, my, mx + 8, mill_base_y)
         for b = 0, 3 do
             local ang = t * 1.4 + i + b * (math.pi * 0.5)
             love.graphics.line(mx, my, mx + math.cos(ang) * 18, my + math.sin(ang) * 18)
         end
     end
+
+    -- Rolling hills drawn over farm foundations for clean slope clipping
+    drawMountainLayer(scroll, HILL_BASE_Y, HILL_AMP, HILL_FREQ, { 0.24, 0.42, 0.28, 1.0 }, HILL_SEED)
 end
 
 local function drawTreeLayer(scroll, base_y, spacing, scale, col)
@@ -211,13 +269,18 @@ local function drawSteamTrain(x, y, phase)
     love.graphics.setColor(0.18, 0.19, 0.23, 1)
     love.graphics.polygon("fill", 156, -78, 150, -118, 176, -118, 170, -78)
 
-    -- Cowcatcher & Glowing Headlamp Beam
+    -- Cowcatcher & Glowing Headlamp Beam (soft tapered cone)
     love.graphics.setColor(0.35, 0.36, 0.40, 1)
     love.graphics.polygon("fill", 188, -24, 218, -8, 188, -8)
     love.graphics.setColor(1.0, 0.96, 0.78, 1)
     love.graphics.circle("fill", 190, -64, 8)
-    love.graphics.setColor(1.0, 0.94, 0.68, 0.18)
-    love.graphics.polygon("fill", 194, -68, 560, -155, 560, 15, 194, -60)
+    local prev_blend, prev_alpha = love.graphics.getBlendMode()
+    love.graphics.setBlendMode("add")
+    love.graphics.setColor(1.0, 0.94, 0.68, 0.38)
+    lovemap.withEffect(headlight_shader, function()
+        love.graphics.draw(headlight_mesh)
+    end)
+    love.graphics.setBlendMode(prev_blend, prev_alpha)
 
     -- Tender & Driving Wheels + Animated Connecting Rod
     local wheel_angle = phase * 14
